@@ -18,6 +18,7 @@ import type { OpenNowApi } from "@shared/gfn";
 import { createSession, pollSession, stopSession, getActiveSessions, claimSession } from "@main/gfn/cloudmatch";
 import { fetchMainGames, fetchLibraryGames, fetchPublicGames as fetchPublicGamesElectron, resolveLaunchAppId } from "@main/gfn/games";
 import { BrowserSignalingClient } from "./browserSignaling";
+import { isNativeStreamerAvailable } from "../gfn/nativeStreamBridge";
 
 // Call a Capacitor native plugin method directly via the low-level bridge.
 // This bypasses registerPlugin() which behaves inconsistently across Capacitor versions.
@@ -211,4 +212,17 @@ export function getPlatformApi(): OpenNowApi {
   }
 
   return _api;
+}
+
+/**
+ * Check if native WebRTC streaming should be used instead of browser WebRTC.
+ * Returns true on Android when the NativeStreamer plugin is available.
+ */
+export function shouldUseNativeStreaming(): boolean {
+  const platform = getPlatform();
+  if (platform !== "capacitor") {
+    return false;
+  }
+
+  return isNativeStreamerAvailable();
 }
