@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { JSX } from "react";
 
-import { getPlatformApi } from "./platform/index";
+import { getPlatformApi, shouldUseNativeStreaming } from "./platform/index";
 import { isAndroid } from "./platform/detect";  // isAndroid is now a function -- call it as isAndroid()
 import { TouchGamepad, parseLayout } from "./components/TouchGamepad";
 import type { GamepadElementId, GamepadLayout } from "./components/TouchGamepad";
@@ -26,6 +26,7 @@ import {
   type StreamDiagnostics,
   type StreamTimeWarning,
 } from "./gfn/webrtcClient";
+import { NativeStreamBridge } from "./gfn/nativeStreamBridge";
 import { formatShortcutForDisplay, isShortcutMatch, normalizeShortcut } from "./shortcuts";
 import { useControllerNavigation } from "./controllerNavigation";
 
@@ -352,12 +353,14 @@ export function App(): JSX.Element {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const clientRef = useRef<GfnWebRtcClient | null>(null);
+  const nativeBridgeRef = useRef<NativeStreamBridge | null>(null);
   const touchHandlerRef = useRef<TouchInputHandler | null>(null);
   const sessionRef = useRef<SessionInfo | null>(null);
   const hasInitializedRef = useRef(false);
   const regionsRequestRef = useRef(0);
   const launchInFlightRef = useRef(false);
   const exitPromptResolverRef = useRef<((confirmed: boolean) => void) | null>(null);
+  const usingNativeStreamerRef = useRef(false);
 
   // Session ref sync
   useEffect(() => {
@@ -745,6 +748,11 @@ export function App(): JSX.Element {
 
   // Signaling events
   useEffect(() => {
+    const useNative = shouldUseNativeStreaming();
+    usingNativeStreamerRef.current = useNative;
+
+    let nativeListenerCleanup: (() => void) | null = null;
+
     const unsubscribe = getPlatformApi().onSignalingEvent(async (event: MainToRendererSignalingEvent) => {
       console.log(`[App] Signaling event: ${event.type}`, event.type === "offer" ? `(SDP ${event.sdp.length} chars)` : "", event.type === "remote-ice" ? event.candidate : "");
       try {
@@ -762,68 +770,134 @@ export function App(): JSX.Element {
             iceServersCount: activeSession.iceServers?.length,
           }));
 
-          if (!clientRef.current && videoRef.current && audioRef.current) {
-            clientRef.current = new GfnWebRtcClient({
-              videoElement: videoRef.current,
-              audioElement: audioRef.current,
-              microphoneMode: settings.microphoneMode,
-              microphoneDeviceId: settings.microphoneDeviceId || undefined,
-              onLog: (line: string) => console.log(`[WebRTC] ${line}`),
-              onStats: (stats) => setDiagnostics(stats),
-              onEscHoldProgress: (visible, progress) => {
-                setEscHoldReleaseIndicator({ visible, progress });
-              },
-              onTimeWarning: (warning) => {
-                setStreamWarning({
-                  code: warning.code,
-                  message: warningMessage(warning.code),
-                  tone: warningTone(warning.code),
-                  secondsLeft: warning.secondsLeft,
-                });
-              },
-              onMicStateChange: (state) => {
-                console.log(`[App] Mic state: ${state.state}${state.deviceLabel ? ` (${state.deviceLabel})` : ""}`);
-              },
-            });
-            // Auto-start microphone if mode is enabled
-            if (settings.microphoneMode !== "disabled") {
-              void clientRef.current.startMicrophone();
+          if (useNative) {
+            // Native WebRTC streaming path for Android
+            console.log("[App] Using native WebRTC streamer");
+
+            if (!nativeBridgeRef.current) {
+              const bridge = new NativeStreamBridge({
+                onLog: (line: string) => console.log(`[NativeWebRTC] ${line}`),
+                onStats: (stats) => setDiagnostics(stats),
+                onLocalDescription: async (type, sdp) => {
+                  console.log(`[App] Native local description: ${type}`);
+                  if (type === "answer") {
+                    await getPlatformApi().sendAnswer({ sdp });
+                  }
+                },
+                onIceCandidate: async (candidate) => {
+                  console.log(`[App] Native ICE candidate`);
+                  await getPlatformApi().sendIceCandidate(candidate);
+                },
+                onConnectionStateChange: (state) => {
+                  console.log(`[App] Native connection state: ${state}`);
+                  if (state === "connected") {
+                    setLaunchError(null);
+                    setStreamStatus("streaming");
+                    setSessionStartedAtMs((current) => current ?? Date.now());
+                  }
+                },
+                onVideoTrackReceived: () => {
+                  console.log("[App] Native video track received");
+                },
+                onError: (error) => {
+                  console.error(`[App] Native error: ${error}`);
+                },
+              });
+
+              await bridge.initialize();
+              await bridge.showVideoView();
+              await bridge.createPeerConnection(activeSession.iceServers || []);
+
+              nativeBridgeRef.current = bridge;
             }
-          }
 
-          if (clientRef.current) {
-            await clientRef.current.handleOffer(event.sdp, activeSession, {
-              codec: settings.codec,
-              colorQuality: settings.colorQuality,
-              resolution: settings.resolution,
-              fps: settings.fps,
-              maxBitrateKbps: settings.maxBitrateMbps * 1000,
-            });
-            setLaunchError(null);
-            setStreamStatus("streaming");
-            setSessionStartedAtMs((current) => current ?? Date.now());
+            if (nativeBridgeRef.current) {
+              await nativeBridgeRef.current.setRemoteOffer(event.sdp);
+              setLaunchError(null);
+              setStreamStatus("connecting");
+            }
+          } else {
+            // Browser WebRTC streaming path
+            if (!clientRef.current && videoRef.current && audioRef.current) {
+              clientRef.current = new GfnWebRtcClient({
+                videoElement: videoRef.current,
+                audioElement: audioRef.current,
+                microphoneMode: settings.microphoneMode,
+                microphoneDeviceId: settings.microphoneDeviceId || undefined,
+                onLog: (line: string) => console.log(`[WebRTC] ${line}`),
+                onStats: (stats) => setDiagnostics(stats),
+                onEscHoldProgress: (visible, progress) => {
+                  setEscHoldReleaseIndicator({ visible, progress });
+                },
+                onTimeWarning: (warning) => {
+                  setStreamWarning({
+                    code: warning.code,
+                    message: warningMessage(warning.code),
+                    tone: warningTone(warning.code),
+                    secondsLeft: warning.secondsLeft,
+                  });
+                },
+                onMicStateChange: (state) => {
+                  console.log(`[App] Mic state: ${state.state}${state.deviceLabel ? ` (${state.deviceLabel})` : ""}`);
+                },
+              });
+              // Auto-start microphone if mode is enabled
+              if (settings.microphoneMode !== "disabled") {
+                void clientRef.current.startMicrophone();
+              }
+            }
 
-            // On Android, set up touch-to-mouse translation on the video element.
-            if (isAndroid() && videoRef.current && clientRef.current) {
-              touchHandlerRef.current?.dispose();
-              touchHandlerRef.current = new TouchInputHandler(videoRef.current, clientRef.current);
+            if (clientRef.current) {
+              await clientRef.current.handleOffer(event.sdp, activeSession, {
+                codec: settings.codec,
+                colorQuality: settings.colorQuality,
+                resolution: settings.resolution,
+                fps: settings.fps,
+                maxBitrateKbps: settings.maxBitrateMbps * 1000,
+              });
+              setLaunchError(null);
+              setStreamStatus("streaming");
+              setSessionStartedAtMs((current) => current ?? Date.now());
+
+              // On Android (without native streamer), set up touch-to-mouse translation on the video element.
+              if (isAndroid() && videoRef.current && clientRef.current) {
+                touchHandlerRef.current?.dispose();
+                touchHandlerRef.current = new TouchInputHandler(videoRef.current, clientRef.current);
+              }
             }
           }
         } else if (event.type === "remote-ice") {
-          await clientRef.current?.addRemoteCandidate(event.candidate);
+          if (useNative && nativeBridgeRef.current) {
+            await nativeBridgeRef.current.addIceCandidate(event.candidate);
+          } else {
+            await clientRef.current?.addRemoteCandidate(event.candidate);
+          }
         } else if (event.type === "disconnected") {
           console.warn("Signaling disconnected:", event.reason);
           // On Android/WebView, the GFN server closes the signaling WebSocket
           // after the offer/answer exchange completes -- this is normal and does
           // NOT mean the stream ended. Only tear down if we are not yet streaming.
-          if (clientRef.current?.isStreaming?.()) {
+          const isStreaming = useNative
+            ? nativeBridgeRef.current?.isStreaming?.()
+            : clientRef.current?.isStreaming?.();
+          if (isStreaming) {
             console.warn("[App] Signaling closed after stream established -- ignoring (WebRTC media still active)");
             return;
           }
+
+          // Cleanup
           touchHandlerRef.current?.dispose();
           touchHandlerRef.current = null;
-          clientRef.current?.dispose();
-          clientRef.current = null;
+
+          if (useNative && nativeBridgeRef.current) {
+            void nativeBridgeRef.current.hideVideoView();
+            void nativeBridgeRef.current.dispose();
+            nativeBridgeRef.current = null;
+          } else {
+            clientRef.current?.dispose();
+            clientRef.current = null;
+          }
+
           setStreamStatus("idle");
           setSession(null);
           setStreamingGame(null);
@@ -842,7 +916,10 @@ export function App(): JSX.Element {
       }
     });
 
-    return () => unsubscribe();
+    return () => {
+      unsubscribe();
+      nativeListenerCleanup?.();
+    };
   }, [settings]);
 
   // Save settings when changed
@@ -1292,6 +1369,14 @@ export function App(): JSX.Element {
 
       touchHandlerRef.current?.dispose();
       touchHandlerRef.current = null;
+
+      // Clean up native bridge if used
+      if (nativeBridgeRef.current) {
+        await nativeBridgeRef.current.hideVideoView();
+        await nativeBridgeRef.current.dispose();
+        nativeBridgeRef.current = null;
+      }
+
       clientRef.current?.dispose();
       clientRef.current = null;
       setSession(null);
@@ -1312,6 +1397,14 @@ export function App(): JSX.Element {
 
   const handleDismissLaunchError = useCallback(async () => {
     await getPlatformApi().disconnectSignaling().catch(() => {});
+
+    // Clean up native bridge if used
+    if (nativeBridgeRef.current) {
+      await nativeBridgeRef.current.hideVideoView().catch(() => {});
+      await nativeBridgeRef.current.dispose().catch(() => {});
+      nativeBridgeRef.current = null;
+    }
+
     clientRef.current?.dispose();
     clientRef.current = null;
     setSession(null);
